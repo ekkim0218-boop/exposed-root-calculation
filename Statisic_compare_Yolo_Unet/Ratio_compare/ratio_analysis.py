@@ -45,12 +45,12 @@ def concordance_correlation_coefficient(y_true, y_pred):
 
 # ---------------------------------
 # Intraclass Correlation Coefficient (ICC)
-# Two-way mixed effects, absolute agreement, single measure -> ICC(3,1)
+# Two-way model, absolute agreement, single measure -> ICC(A,1)
 # ---------------------------------
 def ICC(y1, y2):
     """
     Calculate Intraclass Correlation Coefficient (ICC).
-    Model: Two-way mixed effects, absolute agreement, single rater/measurement (ICC(3,1)).
+    Model: Two-way model, absolute agreement, single measurement (ICC(A,1)).
     
     Parameters
     ----------
@@ -80,8 +80,8 @@ def ICC(y1, y2):
     # Between raters mean square
     MSC = (np.sum((np.mean(y1) - grand_mean) ** 2) + np.sum((np.mean(y2) - grand_mean) ** 2)) * n / (k - 1)
     
-    # Residual mean square
-    MSE = (np.sum((y1 - mean_rater) ** 2) + np.sum((y2 - mean_rater) ** 2)) / ((n - 1) * (k - 1))
+    # Residual mean square (subject and rater effects removed)
+    MSE = (np.sum((y1 - mean_rater - np.mean(y1) + grand_mean) ** 2) + np.sum((y2 - mean_rater - np.mean(y2) + grand_mean) ** 2)) / ((n - 1) * (k - 1))
     
     icc = (MSR - MSE) / (MSR + (k - 1) * MSE + (k / n) * (MSC - MSE))
     return icc
@@ -371,14 +371,17 @@ def save_results_to_tables(data, results):
             yolo_ccc_ci_lower = np.percentile(yolo_ccc_bootstrap, 2.5)
             yolo_ccc_ci_upper = np.percentile(yolo_ccc_bootstrap, 97.5)
         
-        # ICC도 동일한 방식으로 계산 (간단히 하기 위해 CCC와 동일한 신뢰구간 사용)
-        unet_icc_mean = unet_icc_value
-        unet_icc_ci_lower = unet_icc_value - 0.001
-        unet_icc_ci_upper = unet_icc_value + 0.001
-        
-        yolo_icc_mean = yolo_icc_value
-        yolo_icc_ci_lower = yolo_icc_value - 0.001
-        yolo_icc_ci_upper = yolo_icc_value + 0.001
+        # ICC 신뢰구간도 이미지 단위 부트스트랩으로 계산
+        gt_values = data[f'GT_{cat}'].values
+        icc_bootstrap = {'Unet': [], 'Yolo': []}
+        for _ in range(10000):
+            indices = np.random.choice(len(gt_values), size=len(gt_values), replace=True)
+            for method in icc_bootstrap:
+                icc_bootstrap[method].append(ICC(gt_values[indices], data[f'{method}_{cat}'].values[indices]))
+        unet_icc_mean = np.mean(icc_bootstrap['Unet'])
+        unet_icc_ci_lower, unet_icc_ci_upper = np.percentile(icc_bootstrap['Unet'], [2.5, 97.5])
+        yolo_icc_mean = np.mean(icc_bootstrap['Yolo'])
+        yolo_icc_ci_lower, yolo_icc_ci_upper = np.percentile(icc_bootstrap['Yolo'], [2.5, 97.5])
         
         # 카테고리 이름 설정
         if cat == 'Ratio':

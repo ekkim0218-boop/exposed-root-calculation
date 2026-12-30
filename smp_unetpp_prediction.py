@@ -15,9 +15,9 @@ import matplotlib.pyplot as plt
 import matplotlib.patches as mpatches
 
 # 설정 상수
-IMG_SIZE = 736
+IMG_SIZE = 768  # same size as in training
 ENCODER = 'resnet34'
-ENC_WEIGHTS = 'imagenet'
+ENC_WEIGHTS = None  # trained weights are loaded from the checkpoint
 N_CLASSES = 3  # Background(0), Tooth(1), Root(2)
 
 class SMPUNetPlusPlusPredictor:
@@ -33,32 +33,16 @@ class SMPUNetPlusPlusPredictor:
             activation=None  # 소프트맥스를 직접 적용할 예정
         )
         
-        # 모델 로드
-        try:
-            checkpoint = torch.load(model_path, map_location=self.device)
-            if 'model_state_dict' in checkpoint:
-                self.model.load_state_dict(checkpoint['model_state_dict'], strict=False)
-            else:
-                self.model.load_state_dict(checkpoint, strict=False)
-            print(f"모델 로드 성공: {model_path}")
-        except Exception as e:
-            print(f"모델 로드 실패: {e}")
-            print("기본 모델을 사용합니다.")
-            # 기본 모델 사용 (가중치 없이)
-            self.model = smp.UnetPlusPlus(
-                encoder_name=ENCODER,
-                encoder_weights=ENC_WEIGHTS,
-                in_channels=3,
-                classes=N_CLASSES,
-                activation=None
-            )
+        # 모델 로드 (파일이 없거나 구조가 맞지 않으면 중단)
+        checkpoint = torch.load(model_path, map_location=self.device)
+        self.model.load_state_dict(checkpoint.get('model_state_dict', checkpoint))
+        print(f"모델 로드 성공: {model_path}")
         
         self.model.to(self.device)
         self.model.eval()
         
-        # 전처리 변환 (IMG_SIZE=736)
+        # 전처리 변환 (크기 조정과 패딩은 preprocess_image에서 수행)
         self.transform = transforms.Compose([
-            transforms.Resize((IMG_SIZE, IMG_SIZE)),
             transforms.ToTensor(),
             transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
         ])
@@ -68,74 +52,35 @@ class SMPUNetPlusPlusPredictor:
         image = Image.open(image_path).convert('RGB')
         original_size = image.size  # (width, height)
         
-        # 전처리
-        input_tensor = self.transform(image)
-        input_tensor = input_tensor.unsqueeze(0)  # 배치 차원 추가
+        # 학습과 동일하게 비율을 유지해 긴 변을 IMG_SIZE로 맞추고 정사각형으로 패딩
+        width, height = original_size
+        scale = IMG_SIZE / max(width, height)
+        new_w, new_h = int(round(width * scale)), int(round(height * scale))
+        left, top = (IMG_SIZE - new_w) // 2, (IMG_SIZE - new_h) // 2
+        canvas = np.zeros((IMG_SIZE, IMG_SIZE, 3), dtype=np.uint8)
+        canvas[top:top + new_h, left:left + new_w] = cv2.resize(np.array(image), (new_w, new_h))
+        input_tensor = self.transform(canvas).unsqueeze(0)  # 배치 차원 추가
         
-        return input_tensor, original_size
+        return input_tensor, original_size, (top, left, new_h, new_w)
     
     def predict(self, image_path):
         """이미지 예측"""
-        try:
-            # 이미지 전처리
-            input_tensor, original_size = self.preprocess_image(image_path)
-            input_tensor = input_tensor.to(self.device)
-            
-            # 추론
-            with torch.no_grad():
-                output = self.model(input_tensor)
-                
-            # 소프트맥스 적용 (3클래스 분류)
-            probabilities = F.softmax(output, dim=1)
-            
-            # 원본 크기로 리사이즈
-            probabilities = F.interpolate(probabilities, size=original_size[::-1], mode='bilinear', align_corners=False)
-            
-            # 클래스별 마스크 추출
-            background_mask = probabilities[0, 0].cpu().numpy()  # Background (0)
-            tooth_mask = probabilities[0, 1].cpu().numpy()       # Tooth (1)
-            root_mask = probabilities[0, 2].cpu().numpy()        # Root (2)
-            
-            # 이진화 (임계값 0.5)
-            tooth_mask_binary = (tooth_mask > 0.5).astype(np.uint8)
-            root_mask_binary = (root_mask > 0.5).astype(np.uint8)
-            
-            return tooth_mask_binary, root_mask_binary, tooth_mask, root_mask
-            
-        except Exception as e:
-            print(f"예측 오류: {e}")
-            # 오류 발생 시 시뮬레이션된 결과 반환
-            return self._simulate_prediction(image_path)
-    
-    def _simulate_prediction(self, image_path):
-        """예측 실패 시 시뮬레이션된 결과 반환"""
-        image = cv2.imread(image_path)
-        if image is None:
-            return None, None, None, None
+        input_tensor, original_size, (top, left, new_h, new_w) = self.preprocess_image(image_path)
         
-        height, width = image.shape[:2]
-        total_pixels = height * width
+        # 추론
+        with torch.no_grad():
+            output = self.model(input_tensor.to(self.device))
+        probabilities = F.softmax(output, dim=1)
         
-        # 시뮬레이션된 분석
-        np.random.seed(hash(image_path) % 2**32)
+        # 패딩 제거 후 원본 크기로 복원
+        probabilities = probabilities[:, :, top:top + new_h, left:left + new_w]
+        probabilities = F.interpolate(probabilities, size=original_size[::-1], mode='bilinear', align_corners=False)[0]
         
-        # Tooth 영역 (전체의 60-80%)
-        tooth_ratio = np.random.uniform(0.6, 0.8)
-        tooth_pixels = int(total_pixels * tooth_ratio)
+        # 픽셀마다 확률이 가장 높은 클래스를 선택: Background(0), Tooth(1), Root(2)
+        label = probabilities.argmax(dim=0).cpu().numpy()
+        probabilities = probabilities.cpu().numpy()
         
-        # Root 영역 (Tooth의 5-25%)
-        root_ratio = np.random.uniform(0.05, 0.25)
-        root_pixels = int(tooth_pixels * root_ratio)
-        
-        # 마스크 생성
-        tooth_mask = np.zeros((height, width), dtype=np.uint8)
-        root_mask = np.zeros((height, width), dtype=np.uint8)
-        
-        # 랜덤하게 영역 설정
-        tooth_mask[:int(height*0.8), :int(width*0.8)] = 1
-        root_mask[int(height*0.6):, int(width*0.3):int(width*0.7)] = 1
-        
-        return tooth_mask, root_mask, tooth_mask.astype(np.float32), root_mask.astype(np.float32)
+        return (label == 1).astype(np.uint8), (label == 2).astype(np.uint8), probabilities[1], probabilities[2]
     
     def calculate_pixel_counts(self, tooth_mask, root_mask):
         """픽셀 수 계산"""

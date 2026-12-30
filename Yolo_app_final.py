@@ -54,9 +54,8 @@ try:
     device = torch.device('cpu')  # 또는 'cuda'로 설정하여 GPU 사용
     model.to(device)
 except Exception as e:
-    print(f"Warning: Could not load model from {MODEL_PATH}. Error: {e}")
-    print("Will attempt to use a pretrained YOLO model instead.")
-    model = YOLO('yolov8n-seg.pt')  # 기본 모델 사용
+    # 다른 모델로 대체하면 잘못된 면적이 계산되므로 중단
+    raise SystemExit(f"Error: could not load the fine-tuned model from {MODEL_PATH}: {e}")
 
 # 파일 확장자 검사
 def allowed_file(filename):
